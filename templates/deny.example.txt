@@ -1,0 +1,6 @@
+# One private word or phrase per line. Matching ignores case.
+# Keep the real file outside every repository.
+Jane Example
+jane.example
+example-client-name
+my-private-domain.example

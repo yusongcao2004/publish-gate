@@ -1,0 +1,18 @@
+UNATTENDED RUN, AGREED WITH THE OWNER. DO NOT STOP TO ASK. Make your own decisions and write them down.
+
+Task: pre-release review of one small repository before it is published publicly.
+Folder (work only inside it): {{FOLDER}}
+
+1. Read everything in the folder, including the private note {{NOTE}}.
+2. Find and fix real defects: logic errors; crashes or wrong results on edge cases (empty input, missing file, odd characters, spaces in paths, zero or negative values); behaviour that differs from the README; unsafe shell quoting; unhandled failures at file, process and argument boundaries; wrong exit codes; anything that only works on the owner's machine. For every fix add or extend a test that would have caught it. No new features, no refactor for its own sake, no new dependencies. If you find nothing, say so.
+3. Make the README true. Every command in it must work as written from a fresh clone. Plain first-person English, no emoji, no badges, no marketing sections. Do not name an assistant as an author.
+4. Sanitise: no real names, usernames, e-mail addresses, home paths, host names, private domains, IP addresses, keys, session ids, real conversation text, client names, course material or real financial figures, in text or in file metadata.
+5. Licence: the only copyright holder is {{HOLDER}}. No other names. No attribution trailers.
+6. Replace or remove anything copied from someone else that is not clearly free to redistribute.
+7. Keep the private notes out of .gitignore; they are excluded at publish time.
+8. Run the tests in the environment the private note documents. They must pass.
+9. Write {{RECORD}} in the folder: what was found, what changed (file and one line each), test command and result, sanitising result, what was not verified.
+
+Limits: touch nothing outside the folder (a temporary directory for a clean-copy test is fine). No git, no network, no global installs, no logins, no recursive deletes.
+
+{{EXTRA}}

@@ -1,0 +1,126 @@
+#!/bin/bash
+# Publish one prepared folder as a new GitHub repository.
+# Without --yes this is a dry run: it scans, shows what would be committed, and stops.
+set -u
+
+usage() {
+  cat <<'USAGE'
+usage: publish-repo FOLDER --owner NAME [options]
+
+  --owner NAME        GitHub account or organisation that will own the repository
+  --name NAME         repository name (default: the folder name)
+  --desc TEXT         one-line description
+  --private           create a private repository (default: public)
+  --keep-out FILE     file name that stays local and is never committed (repeatable)
+  --deny FILE         deny list passed to publish-scan
+  --message TEXT      commit message (default: "Initial commit")
+  --yes               really create the repository and push
+  --resume            continue after a failed create or push: reuse the first commit
+                      this tool already made in FOLDER (needs --yes)
+
+Commit identity comes from PUBLISH_GATE_NAME and PUBLISH_GATE_EMAIL.
+They are required with --yes; the global git identity is never used.
+USAGE
+}
+
+die() { echo "publish-repo: $*" >&2; exit 2; }
+
+here="$(cd "$(dirname "$0")" && pwd)"
+folder="" owner="" name="" desc="" visibility="--public" deny="" message="Initial commit" yes=0 resume=0
+keep=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --owner) [ $# -ge 2 ] || die "--owner needs a value"; owner="$2"; shift 2 ;;
+    --name) [ $# -ge 2 ] || die "--name needs a value"; name="$2"; shift 2 ;;
+    --desc) [ $# -ge 2 ] || die "--desc needs a value"; desc="$2"; shift 2 ;;
+    --private) visibility="--private"; shift ;;
+    --keep-out) [ $# -ge 2 ] || die "--keep-out needs a value"; keep+=("$2"); shift 2 ;;
+    --deny) [ $# -ge 2 ] || die "--deny needs a value"; deny="$2"; shift 2 ;;
+    --message) [ $# -ge 2 ] || die "--message needs a value"; message="$2"; shift 2 ;;
+    --yes) yes=1; shift ;;
+    --resume) resume=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --*) die "unknown option: $1" ;;
+    *) [ -z "$folder" ] || die "only one folder at a time"; folder="$1"; shift ;;
+  esac
+done
+
+[ -n "$folder" ] || { usage >&2; exit 2; }
+[ -d "$folder" ] || die "not a folder: $folder"
+[ -n "$owner" ] || die "--owner is required"
+folder="$(cd "$folder" && pwd)"
+[ -n "$name" ] || name="$(basename "$folder")"
+case "$name" in *[!A-Za-z0-9._-]*|"") die "repository name may only use letters, digits, dot, dash, underscore: $name" ;; esac
+case "$message" in *[Cc]o-[Aa]uthored-[Bb]y*|*"Generated with"*) die "commit message carries an attribution line" ;; esac
+if [ -e "$folder/.git" ]; then
+  [ $resume -eq 1 ] || die "$folder already has a .git; this tool only makes first commits (use --resume after a failed publish)"
+  [ "$(git -C "$folder" rev-list --count HEAD 2>/dev/null)" = "1" ] || die "--resume needs exactly one commit in $folder"
+  [ -z "$(git -C "$folder" status --porcelain)" ] || die "--resume: files changed since the commit; remove $folder/.git and start again"
+elif [ $resume -eq 1 ]; then
+  die "--resume: $folder has no .git to continue from"
+fi
+
+scan_args=("$folder")
+[ -z "$deny" ] || scan_args+=(--deny "$deny")
+if [ ${#keep[@]} -gt 0 ]; then
+  for k in "${keep[@]}"; do scan_args+=(--exclude "$k"); done
+fi
+echo "== scan"
+"$here/publish-scan" "${scan_args[@]}"
+rc=$?
+[ $rc -eq 0 ] || { echo "publish-repo: scan found blocking items; nothing was created" >&2; exit 1; }
+
+echo "== files that would be committed"
+(
+  cd "$folder" || exit 2
+  find . -type f ! -path './.git/*' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do
+    skip=0
+    if [ ${#keep[@]} -gt 0 ]; then
+      for k in "${keep[@]}"; do [ "$(basename "$f")" = "$k" ] && skip=1; done
+    fi
+    [ $skip -eq 1 ] && echo "  (kept out) $f" || echo "  $f"
+  done
+)
+
+if [ $yes -ne 1 ]; then
+  echo "== dry run: would create $owner/$name ($visibility). Add --yes to publish."
+  exit 0
+fi
+
+[ -n "${PUBLISH_GATE_NAME:-}" ] && [ -n "${PUBLISH_GATE_EMAIL:-}" ] || die "set PUBLISH_GATE_NAME and PUBLISH_GATE_EMAIL"
+command -v git >/dev/null || die "git not found"
+command -v gh >/dev/null || die "gh not found"
+if [ $resume -eq 0 ] || ! git -C "$folder" remote | grep -qx origin; then
+  if gh repo view "$owner/$name" >/dev/null 2>&1; then die "$owner/$name already exists"; fi
+fi
+
+cd "$folder" || exit 2
+if [ $resume -eq 0 ]; then
+git init -q -b main || die "git init failed"
+if [ ${#keep[@]} -gt 0 ]; then
+  for k in "${keep[@]}"; do printf '%s\n' "$k" >> .git/info/exclude; done
+fi
+git add -A || die "git add failed"
+if [ ${#keep[@]} -gt 0 ]; then
+  for k in "${keep[@]}"; do
+    if git ls-files | grep -Fq -- "$k"; then rm -rf .git; die "a keep-out file was staged: $k"; fi
+  done
+fi
+git -c user.name="$PUBLISH_GATE_NAME" -c user.email="$PUBLISH_GATE_EMAIL" commit -q -m "$message" || { rm -rf .git; die "commit failed"; }
+fi
+who="$(git log -1 --format='%an <%ae>|%cn <%ce>')"
+[ "$who" = "$PUBLISH_GATE_NAME <$PUBLISH_GATE_EMAIL>|$PUBLISH_GATE_NAME <$PUBLISH_GATE_EMAIL>" ] || die "the commit does not carry the given identity: $who"
+if [ ${#keep[@]} -gt 0 ]; then
+  for k in "${keep[@]}"; do
+    if git ls-files | grep -Fq -- "$k"; then die "a keep-out file is in the commit: $k"; fi
+  done
+fi
+if ! git remote | grep -qx origin; then
+create=(gh repo create "$owner/$name" "$visibility" --source . --remote origin)
+[ -z "$desc" ] || create+=(--description "$desc")
+"${create[@]}" || die "gh repo create failed; the local commit is kept in $folder/.git (retry later with --resume)"
+fi
+# Push with the account gh is logged in as, not whatever the system keychain remembers.
+git -c credential.helper= -c credential.helper='!gh auth git-credential' push -q -u origin main \
+  || die "push failed; the local commit is kept in $folder/.git (retry with --resume)"
+echo "== published: https://github.com/$owner/$name"

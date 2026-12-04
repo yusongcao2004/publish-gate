@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Scan a folder for things that should not be published.
+
+Exit status: 0 = nothing blocking, 1 = at least one blocking finding,
+2 = usage error. Warnings do not change the exit status unless --strict.
+"""
+import argparse
+import fnmatch
+import os
+import re
+import sys
+
+BLOCK, WARN = "BLOCK", "warn"
+
+SAFE_EMAIL = re.compile(
+    r"(@example\.(com|org|net)$|@users\.noreply\.github\.com$|^noreply@|^git@|@localhost$|@[0-9]+x\.)",
+    re.I,
+)
+SAFE_IP = re.compile(r"^(127\.|0\.0\.0\.0$|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|10\.0\.0\.|192\.168\.[01]\.)")
+SAFE_VALUE = re.compile(r"(?i)(fixture|example|placeholder|dummy|changeme|redacted|your[-_ ]|xxxx)")
+SAFE_HOME = {"you", "me", "user", "username", "name", "someone", "alice", "bob", "example", "runner", "shared"}
+
+RULES = [
+    ("private-key", BLOCK, re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("api-key", BLOCK, re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")),
+    ("github-token", BLOCK, re.compile(r"(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
+    ("aws-key", BLOCK, re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])")),
+    ("slack-token", BLOCK, re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("jwt", BLOCK, re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}")),
+    ("secret-assignment", BLOCK, re.compile(
+        r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*[\"']([^\"'\s$<{]{12,})[\"']")),
+    ("ai-attribution", BLOCK, re.compile(r"(?i)(co-authored-" r"by:|generated " r"with \[?claude|generated " r"by (chatgpt|codex|claude))")),
+    ("placeholder", BLOCK, re.compile("COPYRIGHT_" "HOLDER|TODO_BEFORE_" "PUBLISH")),
+    ("home-path", BLOCK, re.compile(r"(?:(?<![A-Za-z0-9_.}$~-])/Users/|(?<![A-Za-z0-9_.}$~-])/home/|[A-Za-z]:\\Users\\)([A-Za-z0-9._-]+)")),
+    ("email", BLOCK, re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")),
+    ("ip-address", WARN, re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])")),
+]
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+
+
+def mask(text):
+    text = text.strip()
+    if len(text) <= 8:
+        return text[:2] + "***"
+    return text[:4] + "***" + text[-2:]
+
+
+def is_binary(data):
+    return b"\0" in data[:8192]
+
+
+def strings_of(data):
+    """Printable runs from a binary file, so metadata is still checked."""
+    out = []
+    for m in re.finditer(rb"[\x20-\x7e]{6,}", data):
+        out.append(m.group().decode("ascii"))
+    return out
+
+
+def load_deny(path):
+    words = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                words.append(line)
+    return words
+
+
+def check_line(line, deny):
+    for name, level, rx in RULES:
+        for m in rx.finditer(line):
+            hit = m.group(0)
+            if name == "email" and SAFE_EMAIL.search(hit):
+                continue
+            if name == "home-path" and m.group(1).lower() in SAFE_HOME:
+                continue
+            if name == "ip-address":
+                parts = hit.split(".")
+                if any(int(p) > 255 for p in parts) or SAFE_IP.match(hit):
+                    continue
+            if name == "secret-assignment":
+                if SAFE_VALUE.search(m.group(2)):
+                    continue
+                hit = m.group(1) + "=" + mask(m.group(2))
+            elif level == BLOCK and name not in ("ai-attribution", "placeholder", "home-path"):
+                hit = mask(hit)
+            yield name, level, hit
+    low = line.lower()
+    for word in deny:
+        if word.lower() in low:
+            yield "deny-list", BLOCK, mask(word)
+
+
+def scan(root, deny, excludes, max_bytes):
+    findings = []
+    names = []
+    for base, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for fn in sorted(files):
+            full = os.path.join(base, fn)
+            rel = os.path.relpath(full, root)
+            if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fn, pat) for pat in excludes):
+                continue
+            names.append(rel)
+            for name, level, hit in check_line(rel, deny):
+                findings.append((level, rel, 0, name + " in file name", hit))
+            try:
+                rel.encode("ascii")
+            except UnicodeEncodeError:
+                findings.append((WARN, rel, 0, "non-ascii file name", rel))
+            if os.path.islink(full):
+                findings.append((WARN, rel, 0, "symlink", os.readlink(full)))
+                continue
+            try:
+                size = os.path.getsize(full)
+                with open(full, "rb") as fh:
+                    data = fh.read()
+            except OSError as exc:
+                findings.append((WARN, rel, 0, "unreadable", str(exc)))
+                continue
+            if size > max_bytes:
+                findings.append((WARN, rel, 0, "large file", "%d bytes" % size))
+            if is_binary(data):
+                lines = strings_of(data)
+                numbered = [(0, s) for s in lines]
+            else:
+                text = data.decode("utf-8", errors="replace")
+                numbered = list(enumerate(text.splitlines(), 1))
+            for no, line in numbered:
+                for name, level, hit in check_line(line, deny):
+                    findings.append((level, rel, no, name, hit))
+    top = {n.lower() for n in names if os.sep not in n}
+    if not any(n.startswith("readme") for n in top):
+        findings.append((BLOCK, ".", 0, "missing file", "README"))
+    if not any(n.startswith(("license", "licence", "copying")) for n in top):
+        findings.append((WARN, ".", 0, "missing file", "LICENSE"))
+    return findings, names
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("folder")
+    ap.add_argument("--deny", metavar="FILE", help="text file, one private word per line (names, domains, clients)")
+    ap.add_argument("--exclude", metavar="GLOB", action="append", default=[],
+                    help="file name or relative path pattern to leave out (repeatable)")
+    ap.add_argument("--strict", action="store_true", help="treat warnings as blocking")
+    ap.add_argument("--max-bytes", type=int, default=5 * 1024 * 1024, help="warn above this file size")
+    ap.add_argument("--list", action="store_true", help="also print the files that were checked")
+    args = ap.parse_args(argv)
+
+    if not os.path.isdir(args.folder):
+        print("publish-scan: not a folder: %s" % args.folder, file=sys.stderr)
+        return 2
+    deny = []
+    if args.deny:
+        try:
+            deny = load_deny(args.deny)
+        except OSError as exc:
+            print("publish-scan: cannot read deny list: %s" % exc, file=sys.stderr)
+            return 2
+
+    findings, names = scan(args.folder, deny, args.exclude, args.max_bytes)
+    if args.list:
+        for n in names:
+            print("checked  %s" % n)
+    blocking = 0
+    for level, rel, no, name, hit in findings:
+        if level == BLOCK or args.strict:
+            blocking += 1
+        where = rel if not no else "%s:%d" % (rel, no)
+        print("%-5s %s: %s: %s" % (level, where, name, hit))
+    warns = len(findings) - sum(1 for f in findings if f[0] == BLOCK)
+    print("publish-scan: %d files, %d blocking, %d warnings" % (
+        len(names), sum(1 for f in findings if f[0] == BLOCK), warns))
+    return 1 if blocking else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
