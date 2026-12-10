@@ -1,5 +1,7 @@
 # publish-gate
 
+English · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md)
+
 I keep a lot of small tools and experiments on my own machine. Putting them on GitHub is easy; putting them there without a home path, an e-mail address or a half-finished licence line is the part I kept getting wrong. This repository is the checklist I ended up with, written as a skill for a coding assistant, plus the two commands that enforce it.
 
 ## What is in here
